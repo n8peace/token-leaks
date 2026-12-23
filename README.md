@@ -1,6 +1,6 @@
 # token-leaks
 
-Find the tokens your AI coding agent is wasting, and what to change. Works on your own Claude Code and Codex CLI logs. No account, no network calls, no paid service, and no packages to install. Needs Python 3.9 or newer.
+Find the usage your AI coding agent is wasting, and what to change. (It is about wasted tokens, not leaked passwords or API keys. It does not scan for secrets.) Works on your own Claude Code and Codex CLI logs. No account, no network calls, no paid service, and no packages to install. Needs Python 3.9 or newer.
 
 ## First result in two minutes
 
@@ -37,6 +37,8 @@ Then ask your agent: "Where are my tokens going?"
 | Polling | Turns spent only waiting or checking. | Measured, classification is a heuristic |
 | Repeated failures | The same call failing again with the same error. | Measured |
 | Premium model on read-only subagents | Search and read work on the most expensive model. | Estimate |
+
+Startup context and long context are totals carried, not amounts you can save; the report says so, and shows what each 10,000 tokens trimmed from startup would have saved. Evidence is grouped by session.
 
 Findings are ranked by estimated API list price, because a cached token costs far less than a fresh one. Use `--sort tokens` to rank by raw tokens. **Findings overlap. Do not add them up.**
 

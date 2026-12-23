@@ -237,6 +237,20 @@ class TokenLeaksTests(unittest.TestCase):
             report, _ = self.run_cli(self.custom_args(root))
             self.assertEqual(report["totals"]["claude"]["cache_write"], 500)
 
+    def test_evidence_is_grouped_by_session_and_carried_totals_say_so(self):
+        report, _ = self.run_cli(["--sample", "--json"])
+        for finding in report["findings"]:
+            keys = [(row["tool"], row["session"]) for row in finding["evidence"]]
+            self.assertEqual(len(keys), len(set(keys)), finding["id"])
+        startup = next(f for f in report["findings"] if f["id"] == "startup_context")
+        row = startup["evidence"][0]
+        self.assertEqual(row["cases"], startup["calls"])
+        self.assertEqual(row["tokens"], startup["tokens"])
+        self.assertEqual(startup["saving_per_10k_trimmed"]["tokens"], 10000 * startup["calls"])
+        _, output = self.run_cli(["--sample"])
+        self.assertIn("tokens carried", output)
+        self.assertIn("not what you can save", " ".join(output.split()))
+
     def test_script_has_no_network_or_subprocess_imports(self):
         tree = ast.parse(SCRIPT.read_text(encoding="utf-8"))
         imported = set()

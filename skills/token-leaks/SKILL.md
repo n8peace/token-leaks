@@ -1,6 +1,6 @@
 ---
 name: token-leaks
-description: Find wasted tokens in your own Claude Code and Codex logs and say what to change. Use for "where are my tokens going", "why am I hitting my limit", "token leaks", "audit my token usage", "cut my AI coding cost", or a weekly usage review. Runs locally, with no account and no network calls.
+description: Find wasted token usage in your own Claude Code and Codex logs and say what to change. This is about usage and cost, not leaked API keys or secrets. Use for "where are my tokens going", "why am I hitting my limit", "token leaks", "audit my token usage", "cut my AI coding cost", or a weekly usage review. Runs locally, with no account and no network calls.
 ---
 
 # token-leaks
@@ -17,7 +17,7 @@ Useful flags: `--days N`, `--exclude TEXT` (repeatable, drops a project), `--top
 
 1. Lead with the top three findings, in the report's order. For each: tokens, estimated list price, and the one fix.
 2. Say which are measured and which are estimates.
-3. Say that findings overlap and must not be added up.
+3. Say that findings overlap and must not be added up. Startup context and long context are totals carried, not savings. Never call them money the user can save; use the per 10,000 trimmed line for startup.
 4. Say that dollar figures are API list prices, not the user's bill.
 5. Offer to make one fix (for example, trim CLAUDE.md or turn off an unused MCP server). Change nothing without a yes.
 

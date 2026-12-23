@@ -12,6 +12,7 @@ import textwrap
 from pathlib import Path
 
 
+TRIM_STEP = 10000
 MODEL_RE = re.compile(r"^(claude|gpt|codex)-[a-z0-9.\-]{1,40}$")
 HEX_RE = re.compile(r"^[0-9a-fA-F-]{8,}$")
 BUILTINS = {
@@ -559,21 +560,48 @@ def evidence(call, **values):
         row["project"] = os.path.basename(call["cwd"].rstrip(os.sep))
     row.update(values)
     row["_priced"] = bool(call.get("rule"))
+    row["_key"] = (call["tool"], call["session"])
     return row
 
-def add_finding(findings, finding_id, basis, rows, tokens, usd, items=None, detail=None):
+def group_by_session(rows):
+    """One evidence row per session: total tokens and cases, plus the peak or usual detail."""
+    groups = {}
+    for row in rows:
+        groups.setdefault(row.pop("_key"), []).append(row)
+    result = []
+    for members in groups.values():
+        dates = sorted(member["date"] for member in members)
+        top = max(members, key=lambda member: member.get("tokens", 0))
+        merged = {"tool": top["tool"], "session": top["session"], "date": dates[0],
+                  "last_date": dates[-1], "model": top["model"], "cases": len(members),
+                  "tokens": sum(member.get("tokens", 0) for member in members)}
+        for key, value in top.items():
+            if key in merged:
+                continue
+            if isinstance(value, int):
+                merged["max_" + key] = max(member.get(key, 0) for member in members)
+            else:
+                values = [member[key] for member in members if key in member]
+                merged[key] = max(sorted(set(values)), key=values.count)
+        result.append(merged)
+    return sorted(result, key=lambda row: row["tokens"], reverse=True)
+
+def add_finding(findings, finding_id, basis, rows, tokens, usd, items=None, detail=None, extra=None):
     if not rows:
         return
     title, meaning, fix = FINDING_INFO[finding_id]
     unpriced = sum(1 for row in rows if not row.get("_priced", True))
     for row in rows:
         row.pop("_priced", None)
+    cases = len(rows) if items is None else items
+    sessions = group_by_session(rows)
     findings.append({
         "id": finding_id, "title": title, "basis": basis,
-        "calls": len(rows) if items is None else items, "tokens": int(round(tokens)),
+        "calls": cases, "tokens": int(round(tokens)), "sessions": len(sessions),
         "usd": usd if usd else None, "unpriced_cases": unpriced, "meaning": meaning, "fix": fix,
-        "evidence": sorted(rows, key=lambda row: row.get("tokens", 0), reverse=True)[:5],
+        "evidence": sessions[:5],
         **({"detail": detail} if detail else {}),
+        **(extra or {}),
     })
 
 def analyze(calls, threads, start, until, threshold, rules_by_id):
@@ -590,7 +618,10 @@ def analyze(calls, threads, start, until, threshold, rules_by_id):
             total_tokens += excess
             total_usd += excess * per_token if per_token is not None else 0
     add_finding(findings, "long_context", "estimate", rows, total_tokens,
-                total_usd)
+                total_usd, extra={"carried_note": (
+                    "This is the total carried past the line, not what you can save. Some of that history "
+                    "is needed, and /clear or /compact has its own cost. The logs cannot show how much is "
+                    "savable.")})
 
     rows, total_tokens, total_usd, causes = [], 0, 0.0, {}
     for thread_calls in threads.values():
@@ -631,6 +662,7 @@ def analyze(calls, threads, start, until, threshold, rules_by_id):
 
     rows, total_tokens, total_usd = [], 0, 0.0
     baselines = {}
+    saved_tokens, saved_usd = 0, 0.0
     for thread_calls in threads.values():
         if not thread_calls:
             continue
@@ -650,11 +682,18 @@ def analyze(calls, threads, start, until, threshold, rules_by_id):
                 if per_token is not None:
                     total_usd += excess * per_token
                 total_tokens += excess
+                trimmed = min(excess, TRIM_STEP)
+                saved_tokens += trimmed
+                saved_usd += trimmed * (per_token or 0)
                 rows.append(evidence(call, tokens=excess, baseline=baseline))
     medians = [f"{group} median first call: {int(statistics.median(values)):,} ({len(values):,} threads)"
                for group, values in sorted(baselines.items())]
     add_finding(findings, "startup_context", "estimate", rows, total_tokens,
-                total_usd, detail=", ".join(medians))
+                total_usd, detail=", ".join(medians),
+                extra={"carried_note": (
+                    "This is the total carried above 20,000 tokens, not what you can save. Most setups "
+                    "need some of it."),
+                    "saving_per_10k_trimmed": {"tokens": int(saved_tokens), "usd": saved_usd or None}})
 
     result_findings(calls, threads, window_calls, findings)
     polling_and_retries(threads, window_calls, findings)
@@ -811,11 +850,13 @@ def totals(window_calls):
     return result, sum(price(call) or 0 for call in window_calls), len(priced)
 
 def display_evidence(row):
-    extras = []
+    dates = row["date"] if row["date"] == row["last_date"] else f"{row['date']} to {row['last_date']}"
+    extras = [f"{row['tokens']:,} tokens", f"cases: {row['cases']:,}"]
     for key, value in row.items():
-        if key not in {"tool", "session", "date", "model"}:
-            extras.append(f"{key.replace('_', ' ')} {value:,}" if isinstance(value, int) else f"{key.replace('_', ' ')} {value}")
-    return f"{row['tool']} {row['session']} {row['date']} {row['model']}; " + ", ".join(extras)
+        if key not in {"tool", "session", "date", "last_date", "model", "tokens", "cases"}:
+            label = key.replace("_", " ")
+            extras.append(f"{label} {value:,}" if isinstance(value, int) else f"{label} {value}")
+    return f"{row['tool']} {row['session']} {dates} {row['model']}; " + ", ".join(extras)
 
 def money(value):
     return f"${value:,.2f}" if value >= 1 or value == 0 else f"${value:.4f}"
@@ -838,17 +879,26 @@ def render_text(report, args):
         f"Estimated list price: {money(report['estimated_list_price_usd'])}; "
         f"{int(report['priced_call_share'] * 1000) / 10}% of calls priced",
         "Dollar figures are estimates at published API list prices, not your bill. Subscription plans are billed differently.",
+        "Findings are ordered by size. Some are totals carried, which is more than you can save.",
     ])
     for index, finding in enumerate(report["findings"], 1):
         dollars = "not priced" if finding["usd"] is None else money(finding["usd"])
         if finding["usd"] is not None and finding["unpriced_cases"]:
             dollars = "at least " + dollars
-        lines.extend(["", f"{index}. {finding['title']}: {finding['tokens']:,} tokens, {dollars} ({finding['basis']}, cases: {finding['calls']:,})",
+        unit = "tokens carried" if "carried_note" in finding else "tokens"
+        lines.extend(["", f"{index}. {finding['title']}: {finding['tokens']:,} {unit}, {dollars} ({finding['basis']}, cases: {finding['calls']:,})",
                       f"   Meaning: {finding['meaning']}", f"   Fix: {finding['fix']}"])
+        if "carried_note" in finding:
+            lines.append("   Not all waste: " + finding["carried_note"])
+        saving = finding.get("saving_per_10k_trimmed")
+        if saving:
+            worth = f" (about {money(saving['usd'])})" if saving["usd"] else ""
+            lines.append(f"   Saving: each 10,000 tokens cut from the first turn would have saved about "
+                         f"{saving['tokens']:,} tokens{worth} in this window, assuming the same turns.")
         if finding.get("detail"):
             lines.append("   Note: " + finding["detail"])
         for row in finding["evidence"][:3]:
-            lines.append("   Evidence: " + display_evidence(row))
+            lines.append("   Session: " + display_evidence(row))
     lines.extend(["", "Findings overlap (one token can appear in several). Do not add them up."])
     if report["not_priced_models"]:
         lines.append("Not priced models: " + ", ".join(report["not_priced_models"]) + ". Their tokens are included.")
