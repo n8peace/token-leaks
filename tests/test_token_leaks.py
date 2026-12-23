@@ -5,8 +5,11 @@ import io
 import json
 import os
 from pathlib import Path
+import shutil
+import subprocess
 import tempfile
 import unittest
+from unittest import mock
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -15,6 +18,32 @@ RULES = ROOT / "skills" / "token-leaks" / "rules"
 SPEC = importlib.util.spec_from_file_location("token_leaks", SCRIPT)
 token_leaks = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(token_leaks)
+
+
+def builtin_zstd():
+    try:
+        from compression import zstd
+        return zstd
+    except ImportError:
+        return None
+
+
+ZSTD_COMMAND = shutil.which("zstd")
+
+
+def compress(data):
+    """Make a real .zst with whatever this machine has, for the reader tests."""
+    if builtin_zstd():
+        return builtin_zstd().compress(data)
+    return subprocess.run([ZSTD_COMMAND, "-q", "-c"], input=data, stdout=subprocess.PIPE, check=True).stdout
+
+
+class FakeZstandard:
+    """Stands in for the zstandard package, which may not be installed. Same decompressobj shape."""
+
+    class ZstdDecompressor:
+        def decompressobj(self):
+            return builtin_zstd().ZstdDecompressor()
 
 
 class TokenLeaksTests(unittest.TestCase):
@@ -345,7 +374,8 @@ class TokenLeaksTests(unittest.TestCase):
             self.write_jsonl(root / "archived_sessions" / "b.jsonl", other)
             (root / "sessions" / "old.jsonl.zst").write_bytes(b"SAMPLE")
             (root / "sessions" / "a.jsonl.zst").write_bytes(b"SAMPLE")  # has a plain copy
-            report, _ = self.run_cli(args)
+            with mock.patch.object(token_leaks, "zstd_reader", return_value=(None, None)):
+                report, _ = self.run_cli(args)
             self.assertEqual(report["totals"]["codex"]["calls"], 3)
             self.assertEqual(report["compressed_logs_not_read"], 1)
 
@@ -367,7 +397,88 @@ class TokenLeaksTests(unittest.TestCase):
         for action in token_leaks.build_parser()._actions:
             self.assertTrue(action.help, action.dest)
 
-    def test_script_has_no_network_or_subprocess_imports(self):
+    def readers(self):
+        found = []
+        if builtin_zstd():
+            found.append(("builtin", builtin_zstd()))
+            found.append(("package", FakeZstandard))
+        if ZSTD_COMMAND:
+            found.append(("command", ZSTD_COMMAND))
+        return found
+
+    def session_layout(self, root, places):
+        rows = self.codex_rows([{"type": "input_text", "text": "x" * 40000}], 3)
+        data = ("".join(json.dumps(row) + "\n" for row in rows)).encode()
+        for place in places:
+            path = root / place
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(compress(data) if place.endswith(".zst") else data)
+        args = self.custom_args(root)
+        args[args.index("--codex-dir") + 1] = str(root / "sessions")
+        return args, data
+
+    @unittest.skipUnless(builtin_zstd() or ZSTD_COMMAND, "no way to make a .zst here")
+    def test_compressed_logs_read_the_same_with_every_reader(self):
+        with tempfile.TemporaryDirectory(prefix="SAMPLE-token-leaks-") as temporary:
+            args, _ = self.session_layout(Path(temporary), ["sessions/a.jsonl.zst"])
+            for reader in self.readers():
+                with mock.patch.object(token_leaks, "zstd_reader", return_value=reader):
+                    report, _ = self.run_cli(args)
+                self.assertEqual(report["totals"]["codex"]["calls"], 4, reader[0])
+                found = {item["id"]: item for item in report["findings"]}
+                self.assertEqual(found["large_results"]["tokens"], 15000, reader[0])
+                self.assertEqual(report["damaged_compressed_logs"], 0, reader[0])
+
+    @unittest.skipUnless(builtin_zstd() or ZSTD_COMMAND, "no way to make a .zst here")
+    def test_one_session_in_several_places_counts_once(self):
+        with tempfile.TemporaryDirectory(prefix="SAMPLE-token-leaks-") as temporary:
+            args, _ = self.session_layout(Path(temporary), [
+                "sessions/a.jsonl", "sessions/a.jsonl.zst",
+                "archived_sessions/a.jsonl", "archived_sessions/a.jsonl.zst"])
+            report, _ = self.run_cli(args)
+            self.assertEqual(report["files_read"], 1)
+            self.assertEqual(report["totals"]["codex"]["calls"], 4)
+            found = {item["id"]: item for item in report["findings"]}
+            self.assertEqual(found["large_results"]["tokens"], 15000)
+
+    @unittest.skipUnless(builtin_zstd() or ZSTD_COMMAND, "no way to make a .zst here")
+    def test_damaged_compressed_log_is_skipped_and_counted(self):
+        with tempfile.TemporaryDirectory(prefix="SAMPLE-token-leaks-") as temporary:
+            root = Path(temporary)
+            args, data = self.session_layout(root, ["sessions/good.jsonl"])
+            packed = compress(data)
+            (root / "sessions" / "cut.jsonl.zst").write_bytes(packed[:len(packed) // 2])
+            (root / "sessions" / "junk.jsonl.zst").write_bytes(b"SAMPLE not zstd at all")
+            for reader in self.readers():
+                with mock.patch.object(token_leaks, "zstd_reader", return_value=reader):
+                    report, _ = self.run_cli(args)
+                    _, output = self.run_cli(args[:-1])
+                self.assertEqual(report["damaged_compressed_logs"], 2, reader[0])
+                self.assertEqual(report["totals"]["codex"]["calls"], 4, reader[0])
+                self.assertIn("damaged or cut off", output)
+
+    def test_without_any_zstd_reader_the_report_says_how_to_fix_it(self):
+        with tempfile.TemporaryDirectory(prefix="SAMPLE-token-leaks-") as temporary:
+            root = Path(temporary)
+            (root / "codex").mkdir()
+            (root / "codex" / "old.jsonl.zst").write_bytes(b"SAMPLE")
+            with mock.patch.object(token_leaks, "zstd_reader", return_value=(None, None)):
+                report, _ = self.run_cli(self.custom_args(root))
+                _, output = self.run_cli(self.custom_args(root)[:-1])
+            self.assertEqual(report["compressed_logs_not_read"], 1)
+            self.assertIn("To read them", output)
+
+    def test_only_the_zstd_command_is_ever_run_and_never_through_a_shell(self):
+        tree = ast.parse(SCRIPT.read_text(encoding="utf-8"))
+        runs = [node for node in ast.walk(tree) if isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Attribute)
+                and getattr(node.func.value, "id", "") in ("subprocess", "os")
+                and node.func.attr in ("Popen", "run", "call", "system", "popen", "check_output", "check_call")]
+        self.assertEqual(len(runs), 1)
+        self.assertIsInstance(runs[0].args[0], ast.List)
+        self.assertNotIn("shell", [keyword.arg for keyword in runs[0].keywords])
+
+    def test_script_has_no_network_imports(self):
         tree = ast.parse(SCRIPT.read_text(encoding="utf-8"))
         imported = set()
         for node in ast.walk(tree):
@@ -375,7 +486,7 @@ class TokenLeaksTests(unittest.TestCase):
                 imported.update(alias.name.split(".")[0] for alias in node.names)
             elif isinstance(node, ast.ImportFrom) and node.module:
                 imported.add(node.module.split(".")[0])
-        self.assertTrue({"subprocess", "socket", "urllib", "http", "requests"}.isdisjoint(imported))
+        self.assertTrue({"socket", "urllib", "http", "requests"}.isdisjoint(imported))
 
     def test_no_dash_characters_in_user_facing_files(self):
         paths = [SCRIPT, ROOT / "tests" / "test_token_leaks.py", ROOT / "README.md",

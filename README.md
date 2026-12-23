@@ -59,7 +59,7 @@ A dollar figure marked "at least" includes some cases from a model with no price
 
 ## Privacy
 
-Everything runs on your machine. The tool opens only `.jsonl` files under the Claude projects folder, the Codex sessions folder, and the Codex `archived_sessions` folder next to it, plus its own rule files. By default the report contains no prompt text, file contents, commands, paths, project names, or people's names: only counts, dates, model ids (a name with no price file that does not follow a public naming pattern shows as "other"), built-in tool names, a short list of common command names (such as `git` or `grep`), and the first 8 characters of session ids. Check any report before you share it, above all with `--show-names`.
+Everything runs on your machine. The tool opens only `.jsonl` and `.jsonl.zst` log files under the Claude projects folder, the Codex sessions folder, and the Codex `archived_sessions` folder next to it, plus its own rule files. Compressed logs are read with Python's own zstd support (3.14 and newer), or the `zstandard` package if you have it. Failing both, it runs your installed `zstd` command, the only program it ever starts, with fixed arguments, the log's path, and no shell. Decompressed text stays in memory and is never written to disk. By default the report contains no prompt text, file contents, commands, paths, project names, or people's names: only counts, dates, model ids (a name with no price file that does not follow a public naming pattern shows as "other"), built-in tool names, a short list of common command names (such as `git` or `grep`), and the first 8 characters of session ids. Check any report before you share it, above all with `--show-names`.
 
 ## Models and prices
 
@@ -67,8 +67,8 @@ Each model has one file in [`skills/token-leaks/rules/`](skills/token-leaks/rule
 
 ## Limits
 
-- Compressed logs (`.jsonl.zst`) are not read. The report says how many were left out, and its totals are lower by that much. Codex may compress many of its logs, so check that line.
-- `archived_sessions` is read, and a session that is also in `sessions` is counted once.
+- Codex compresses older logs (`.jsonl.zst`). Reading them needs Python 3.14 or newer, the `zstandard` package, or the `zstd` command. With none, the report says how many were left out, and its totals are lower by that much.
+- A session kept plain and compressed, or in both `sessions` and `archived_sessions`, is counted once. A damaged or cut-off compressed log is skipped and counted.
 - Polling catches only turns where every tool call is a plain wait: `sleep`, a wait tool, or checking a running command with no input. A status check such as `ls`, `tail`, or `ps`, a sleep after another command, or a check through an MCP tool is missed.
 - The premium subagent check flags only subagents that used nothing but read and search tools. One shell or MCP call hides it, so Codex subagents, which read through the shell, are never flagged.
 - Codex cost may read low. Its logs do not record cache writes, which some models bill above the input price.

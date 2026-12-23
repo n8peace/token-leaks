@@ -2,12 +2,16 @@
 """Find avoidable token use in local Claude Code and Codex CLI logs."""
 
 import argparse
+import contextlib
 import datetime as dt
 import hashlib
+import io
 import json
 import os
 import re
+import shutil
 import statistics
+import subprocess
 import textwrap
 from pathlib import Path
 
@@ -189,9 +193,101 @@ def normalized_call(tool, thread, session, subagent, model, timestamp, usage, to
         "tools": tools, "cwd": "", "inherited": False, "epoch": 0,
     }
 
+class DamagedLog(Exception):
+    """A compressed log that is corrupt or cut off."""
+
+def zstd_reader():
+    """How .zst files can be read here: built in, the zstandard package, the zstd command, or not."""
+    try:
+        from compression import zstd  # Python 3.14 and newer
+        return "builtin", zstd
+    except ImportError:
+        pass
+    try:
+        import zstandard
+        return "package", zstandard
+    except ImportError:
+        pass
+    command = shutil.which("zstd")
+    return ("command", command) if command else (None, None)
+
+def package_chunks(zstandard, path):
+    """Decompressed pieces from the zstandard package, failing if the file stops mid frame."""
+    with open(path, "rb") as handle:
+        stream, open_frame = zstandard.ZstdDecompressor().decompressobj(), False
+        while True:
+            data = handle.read(65536)
+            if not data:
+                break
+            while data:
+                yield stream.decompress(data)
+                data, open_frame = b"", True
+                if stream.eof:
+                    data, open_frame = stream.unused_data, False
+                    stream = zstandard.ZstdDecompressor().decompressobj()
+        if open_frame:
+            raise DamagedLog()
+
+def split_lines(chunks):
+    pieces = []
+    for chunk in chunks:
+        if b"\n" not in chunk:
+            pieces.append(chunk)
+            continue
+        lines = b"".join(pieces + [chunk]).split(b"\n")
+        pieces = [lines.pop()]
+        for line in lines:
+            yield line.decode("utf-8", "replace") + "\n"
+    tail = b"".join(pieces)
+    if tail:
+        yield tail.decode("utf-8", "replace")
+
+def command_lines(command, path):
+    """Stream through the installed zstd command: fixed arguments, no shell, nothing written to disk."""
+    process = subprocess.Popen([command, "-d", "-q", "-c", "--", str(path)], stdin=subprocess.DEVNULL,
+                               stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    try:
+        with io.TextIOWrapper(process.stdout, encoding="utf-8", errors="replace") as text:
+            yield from text
+        if process.wait() != 0:
+            raise DamagedLog()
+    finally:
+        if process.poll() is None:
+            process.kill()
+        process.wait()
+        process.stdout.close()
+
+def compressed_lines(path):
+    kind, tool = zstd_reader()
+    try:
+        if kind == "builtin":
+            with tool.open(path, "rt", encoding="utf-8", errors="replace") as handle:
+                yield from handle
+        elif kind == "package":
+            yield from split_lines(package_chunks(tool, path))
+        elif kind == "command":
+            yield from command_lines(tool, path)
+        else:
+            raise DamagedLog()
+    except Exception:  # each reader has its own error types
+        raise DamagedLog() from None
+
+@contextlib.contextmanager
+def open_log(path):
+    """Lines of a plain or compressed log, streamed."""
+    if path.suffix != ".zst":
+        with path.open(encoding="utf-8", errors="replace") as handle:
+            yield handle
+        return
+    lines = compressed_lines(path)
+    try:
+        yield lines
+    finally:
+        lines.close()
+
 def first_timestamp(path):
     try:
-        with path.open(encoding="utf-8", errors="replace") as handle:
+        with open_log(path) as handle:
             for line in handle:
                 if '"timestamp"' not in line:
                     continue
@@ -202,13 +298,15 @@ def first_timestamp(path):
                 parsed = parse_time(value)
                 if parsed:
                     return parsed
-    except OSError:
+    except (OSError, DamagedLog):
         pass
     return dt.datetime.max.replace(tzinfo=dt.timezone.utc)
 
-def eligible_files(directory, since, sample):
+def eligible_files(directory, since, sample, compressed):
     try:
         paths = list(Path(directory).rglob("*.jsonl"))
+        if compressed:
+            paths += Path(directory).rglob("*.jsonl.zst")
     except (OSError, TypeError):
         return []
     result = []
@@ -230,7 +328,7 @@ def codex_directories(directory):
     return [path, path.parent / "archived_sessions"] if path.name == "sessions" else [path]
 
 def compressed_count(directories, since, sample, excludes):
-    """Compressed logs are not read. Count the ones in the window that have no plain copy."""
+    """With no way to read them, count the compressed logs in the window that have no plain copy."""
     count = 0
     for directory in directories:
         for path in Path(directory).rglob("*.jsonl.zst"):
@@ -310,11 +408,7 @@ def claude_file(path, excludes):
     by_key = {}
     forked = False
     skipped = 0
-    try:
-        handle = path.open(encoding="utf-8", errors="replace")
-    except OSError:
-        return None
-    with handle:
+    with open_log(path) as handle:
         for line in handle:
             if not any(marker in line for marker in (
                     '"assistant"', '"user"', '"compact_boundary"', '"forkedSkill"', '"cwd"')):
@@ -437,11 +531,7 @@ def codex_file(path, excludes):
     meta, model, pending, legacy_pending = None, "", [], []
     previous_total = object()
     skipped = 0
-    try:
-        handle = path.open(encoding="utf-8", errors="replace")
-    except OSError:
-        return None
-    with handle:
+    with open_log(path) as handle:
         for line in handle:
             if not any(marker in line for marker in (
                     '"session_meta"', '"turn_context"', '"token_usage_record"',
@@ -535,16 +625,31 @@ def collect(args, since):
     codex_dirs = codex_directories(args.codex_dir)
     sources = [(args.claude_dir, claude_file)] + [(item, codex_file) for item in codex_dirs]
     excludes = [item.lower() for item in args.exclude]
-    compressed = compressed_count([args.claude_dir] + codex_dirs, since, args.sample, excludes)
+    readable = zstd_reader()[0] is not None
+    compressed = 0 if readable else compressed_count(
+        [args.claude_dir] + codex_dirs, since, args.sample, excludes)
+    damaged = 0
+    codex_names = set()
     for directory, parser in sources:
-        for path in eligible_files(directory, since, args.sample):
-            parsed = parser(path, excludes)
+        for path in eligible_files(directory, since, args.sample, readable):
+            try:
+                parsed = parser(path, excludes)
+            except DamagedLog:
+                damaged += 1
+                continue
+            except OSError:
+                continue
             if not parsed:
                 continue
             if parsed["excluded"]:
                 files_excluded += 1
                 continue
-            files_read += 1
+            # One Codex session can sit plain, compressed, or archived: count it once.
+            name = path.name[:-4] if path.suffix == ".zst" else path.name
+            if parser is not codex_file or name not in codex_names:
+                files_read += 1
+            if parser is codex_file:
+                codex_names.add(name)
             skipped += parsed["skipped"]
             compactions.extend(parsed["compactions"])
             for call in parsed["calls"]:
@@ -585,7 +690,8 @@ def collect(args, since):
                         existing.update(owner)
                         existing["tools"] = kept_tools
     return calls, compactions, files_read, files_excluded, {
-        "skipped_rows": skipped, "compressed_logs_not_read": compressed}
+        "skipped_rows": skipped, "compressed_logs_not_read": compressed,
+        "damaged_compressed_logs": damaged}
 
 def prepare(calls, compactions, rules):
     markers = {}
@@ -923,11 +1029,16 @@ def render_text(report, args):
     if report["compressed_logs_not_read"]:
         notes.append(f"{report['compressed_logs_not_read']:,} compressed logs (.jsonl.zst) were not read, "
                      "so these numbers leave them out.")
+        notes.append("To read them, use Python 3.14 or newer, or install the zstd command or the "
+                     "zstandard package.")
+    if report["damaged_compressed_logs"]:
+        notes.append(f"{report['damaged_compressed_logs']:,} compressed logs were damaged or cut off "
+                     "and were skipped.")
     if report["files_read"] == 0 and report["files_excluded"]:
         return "\n".join([f"All {report['files_excluded']:,} logs found were excluded by --exclude. "
                           "Nothing is left to report."] + notes)
     if report["files_read"] == 0:
-        return "\n".join(notes + ["No logs were found in the configured Claude Code projects directory or "
+        return "\n".join(notes + ["No readable logs were found in the configured Claude Code projects directory or "
                 "Codex sessions directory.\n"
                 "Try --sample to see a report made from invented sample data."])
     window = ("SAMPLE (made-up data)" if args.sample else
