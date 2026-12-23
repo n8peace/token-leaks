@@ -72,7 +72,8 @@ class TokenLeaksTests(unittest.TestCase):
         self.assertEqual(findings["cache_rebuild"]["tokens"], 30000)
         self.assertEqual(findings["polling"]["tokens"], 1000)
         self.assertEqual(report["totals"]["claude"]["calls"], 8)
-        self.assertEqual(report["totals"]["claude"]["uncached_input"], 164800)
+        self.assertEqual(report["totals"]["claude"]["uncached_input"], 134800)
+        self.assertEqual(report["totals"]["claude"]["cache_write"], 60000)
 
     def test_default_output_hides_invented_secrets(self):
         _, output = self.run_cli(["--sample"])
@@ -246,10 +247,125 @@ class TokenLeaksTests(unittest.TestCase):
         row = startup["evidence"][0]
         self.assertEqual(row["cases"], startup["calls"])
         self.assertEqual(row["tokens"], startup["tokens"])
-        self.assertEqual(startup["saving_per_10k_trimmed"]["tokens"], 10000 * startup["calls"])
+        self.assertEqual(startup["saving_per_10k_trimmed"]["tokens"], 71100)  # 7 calls of 10,000, then 1,000 and 100
         _, output = self.run_cli(["--sample"])
         self.assertIn("tokens carried", output)
         self.assertIn("not what you can save", " ".join(output.split()))
+
+    def codex_rows(self, output, later_calls):
+        def record(number):
+            return {"timestamp": f"2026-02-01T00:{number:02d}:00Z", "type": "token_usage_record",
+                    "payload": {"response_id": f"r{number}", "model": "gpt-6-sol",
+                                "usage": {"input_tokens": 100, "output_tokens": 1}}}
+        rows = [{"timestamp": "2026-02-01T00:00:00Z", "type": "session_meta",
+                 "payload": {"id": "abababab-1111-2222-3333-444444444444", "cwd": "/SAMPLE"}},
+                {"timestamp": "2026-02-01T00:00:00Z", "type": "response_item",
+                 "payload": {"type": "custom_tool_call", "call_id": "c1", "name": "exec",
+                             "input": "SAMPLE"}},
+                record(1),
+                {"timestamp": "2026-02-01T00:01:30Z", "type": "response_item",
+                 "payload": {"type": "custom_tool_call_output", "call_id": "c1", "output": output}}]
+        return rows + [record(number) for number in range(2, 2 + later_calls)]
+
+    def findings(self, root):
+        report, _ = self.run_cli(self.custom_args(root))
+        return report, {item["id"]: item for item in report["findings"]}
+
+    def test_codex_input_text_output_is_counted(self):
+        with tempfile.TemporaryDirectory(prefix="SAMPLE-token-leaks-") as temporary:
+            root = Path(temporary)
+            output = [{"type": "input_text", "text": "x" * 40000}]
+            self.write_jsonl(root / "codex" / "a.jsonl", self.codex_rows(output, 3))
+            _, found = self.findings(root)
+            self.assertEqual(found["large_results"]["tokens"], 15000)
+
+    def test_odd_rows_are_skipped_and_counted(self):
+        with tempfile.TemporaryDirectory(prefix="SAMPLE-token-leaks-") as temporary:
+            root = Path(temporary)
+            bad = []
+            for field, value in (("id", ["a"]), ("id", {"a": 1})):
+                row = self.claude_call()
+                row["message"][field] = value
+                bad.append(json.dumps(row))
+            row = self.claude_call()
+            row["requestId"] = ["a"]
+            bad.append(json.dumps(row))
+            row = self.claude_call()
+            row["message"]["content"] = [{"type": "tool_use", "id": "t", "name": ["a"], "input": {}}]
+            bad.append(json.dumps(row))
+            bad.append('{"type":"assistant","x":' + "[" * 100000 + "]" * 100000 + "}")
+            bad.append('{"type":"assistant","x":' + "9" * 5000 + "}")
+            bad.append('{"type":"assistant", broken')
+            path = root / "claude" / "odd.jsonl"
+            path.parent.mkdir(parents=True)
+            path.write_text("\n".join(bad + [json.dumps(self.claude_call(tokens=7))]) + "\n")
+            report, _ = self.run_cli(self.custom_args(root))
+            self.assertEqual(report["totals"]["claude"]["uncached_input"], 7)
+            # Python without a digit limit reads the big number and simply ignores that row.
+            self.assertIn(report["skipped_rows"], (6, 7))
+            _, output = self.run_cli(self.custom_args(root)[:-1])
+            self.assertIn("rows that could not be read", output)
+
+    def test_rebuild_needs_earlier_cache_activity_and_a_price_file_for_idle(self):
+        def pair(first_write, model):
+            first = self.claude_call(message_id="a", tokens=30000 - first_write)
+            second = self.claude_call(message_id="b", tokens=30000, timestamp="2026-02-02T00:00:00Z")
+            first["message"]["usage"]["cache_creation_input_tokens"] = first_write
+            first["message"]["model"] = second["message"]["model"] = model
+            return [first, second]
+        for write, model, expected in ((0, "claude-sonnet-5-6", None),
+                                       (30000, "claude-sonnet-5-6", "idle longer than cache lifetime: 1"),
+                                       (30000, "claude-unlisted-9", "unknown: 1")):
+            with tempfile.TemporaryDirectory(prefix="SAMPLE-token-leaks-") as temporary:
+                root = Path(temporary)
+                self.write_jsonl(root / "claude" / "a.jsonl", pair(write, model))
+                _, found = self.findings(root)
+                self.assertEqual(found.get("cache_rebuild", {}).get("detail"), expected)
+
+    def test_trim_saving_for_a_small_setup(self):
+        with tempfile.TemporaryDirectory(prefix="SAMPLE-token-leaks-") as temporary:
+            root = Path(temporary)
+            self.write_jsonl(root / "claude" / "a.jsonl", [
+                self.claude_call(message_id=f"m{i}", tokens=22000,
+                                 timestamp=f"2026-02-01T00:{i:02d}:00Z") for i in range(10)])
+            _, found = self.findings(root)
+            self.assertEqual(found["startup_context"]["saving_per_10k_trimmed"]["tokens"], 100000)
+
+    def test_archived_sessions_count_once_and_compressed_logs_are_reported(self):
+        with tempfile.TemporaryDirectory(prefix="SAMPLE-token-leaks-") as temporary:
+            root = Path(temporary)
+            rows = self.codex_rows("SAMPLE", 1)
+            args = self.custom_args(root)
+            args[args.index("--codex-dir") + 1] = str(root / "sessions")
+            self.write_jsonl(root / "sessions" / "a.jsonl", rows)
+            self.write_jsonl(root / "archived_sessions" / "a.jsonl", rows)
+            other = self.codex_rows("SAMPLE", 0)
+            other[0]["payload"]["id"] = "cdcdcdcd-1111-2222-3333-444444444444"
+            other[2]["payload"]["response_id"] = "only-archived"
+            self.write_jsonl(root / "archived_sessions" / "b.jsonl", other)
+            (root / "sessions" / "old.jsonl.zst").write_bytes(b"SAMPLE")
+            (root / "sessions" / "a.jsonl.zst").write_bytes(b"SAMPLE")  # has a plain copy
+            report, _ = self.run_cli(args)
+            self.assertEqual(report["totals"]["codex"]["calls"], 3)
+            self.assertEqual(report["compressed_logs_not_read"], 1)
+
+    def test_only_public_or_priced_model_names_are_printed(self):
+        key_like = "-".join(["gpt", "sk", "live", "abc" + "123" + "def" + "456"])  # made up, built here
+        for name in (key_like, "claude-acme-internal", "gpt-4-acmecorp"):
+            self.assertEqual(token_leaks.safe_model(name), "other", name)
+        for name in ("claude-opus-5-6", "claude-3-5-sonnet-20241022", "gpt-6.3-astra", "gpt-4o-mini",
+                     "codex-auto-review"):
+            self.assertEqual(token_leaks.safe_model(name), name)
+        self.assertEqual(token_leaks.safe_model("acme-model", priced=True), "acme-model")
+
+    def test_small_cli_edges(self):
+        _, output = self.run_cli(["--sample", "--exclude", "sample"])
+        self.assertIn("excluded by --exclude", output)
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as raised:
+            token_leaks.run(["--days", "999999999999"])
+        self.assertEqual(raised.exception.code, 2)
+        for action in token_leaks.build_parser()._actions:
+            self.assertTrue(action.help, action.dest)
 
     def test_script_has_no_network_or_subprocess_imports(self):
         tree = ast.parse(SCRIPT.read_text(encoding="utf-8"))

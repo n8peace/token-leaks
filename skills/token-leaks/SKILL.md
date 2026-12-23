@@ -18,7 +18,7 @@ Useful flags: `--days N`, `--exclude TEXT` (repeatable, drops a project), `--top
 1. Lead with the top three findings, in the report's order. For each: tokens, estimated list price, and the one fix.
 2. Say which are measured and which are estimates.
 3. Say that findings overlap and must not be added up. Startup context and long context are totals carried, not savings. Never call them money the user can save; use the per 10,000 trimmed line for startup.
-4. Say that dollar figures are API list prices, not the user's bill.
+4. Say that dollar figures are API list prices, not the user's bill. If the report says logs were skipped or compressed logs were not read, say that too.
 5. Offer to make one fix (for example, trim CLAUDE.md or turn off an unused MCP server). Change nothing without a yes.
 
 ## Rules

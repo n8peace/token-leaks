@@ -13,7 +13,13 @@ from pathlib import Path
 
 
 TRIM_STEP = 10000
-MODEL_RE = re.compile(r"^(claude|gpt|codex)-[a-z0-9.\-]{1,40}$")
+MAX_NUMBER = 10 ** 12
+TEXT_BLOCKS = ("text", "input_text", "output_text")
+# Public model id shapes. Anything else is shown only if it has a price file.
+PUBLIC_MODEL_RE = re.compile(
+    r"claude-(?:(?:opus|sonnet|haiku|fable|mythos)(?:-\d{1,2}){1,2}|\d(?:-\d)?-(?:opus|sonnet|haiku))(?:-\d{8})?"
+    r"|gpt-\d{1,2}(?:\.\d{1,2})?o?(?:-(?:mini|nano|pro|max|codex|sol|terra|luna|astra)){0,3}(?:-\d{4}-\d{2}-\d{2})?"
+    r"|codex-(?:auto-review|mini-latest)")
 HEX_RE = re.compile(r"^[0-9a-fA-F-]{8,}$")
 BUILTINS = {
     "Bash", "Read", "Grep", "Glob", "Edit", "Write", "Agent", "Task", "WebFetch",
@@ -28,7 +34,8 @@ COMMANDS = {
 FINDING_INFO = {
     "long_context": ("Long contexts", "Every response re-reads the whole history, and this is the part past the line.",
                      "Use /clear between unrelated tasks (Codex: /new), and /compact in the middle of a long one."),
-    "cache_rebuild": ("Cache rebuilds", "Context that was already cached got paid for again.",
+    "cache_rebuild": ("Cache rebuilds", "Context that was cached earlier was not read from cache, so it was paid for at a higher rate. "
+                      "Codex logs do not record cache writes, so for Codex this rests on cached input counts alone.",
                       "Pick the model before you start, not midway. After a long break, start fresh with /clear "
                       "or /new instead of resuming a big thread."),
     "startup_context": ("Startup context", "A thread's first turn (instructions, tools, skills, and your first message), re-read on every turn.",
@@ -56,7 +63,8 @@ def number(value, default=0):
     if isinstance(value, bool):
         return default
     try:
-        return max(0, int(value))
+        result = int(value)
+        return default if result > MAX_NUMBER else max(0, result)
     except (TypeError, ValueError, OverflowError):
         return default
 
@@ -81,7 +89,7 @@ def text_chars(value):
         return len(value)
     if isinstance(value, list):
         return sum(len(item.get("text", "")) for item in value
-                   if isinstance(item, dict) and item.get("type") == "text"
+                   if isinstance(item, dict) and item.get("type") in TEXT_BLOCKS
                    and isinstance(item.get("text"), str))
     return 0
 
@@ -91,8 +99,10 @@ def session_label(value):
         return value.replace("-", "")[:8].lower()
     return digest(value)[:8]
 
-def safe_model(value):
-    return value if isinstance(value, str) and MODEL_RE.fullmatch(value) else "other"
+def safe_model(value, priced=False):
+    if isinstance(value, str) and (priced or PUBLIC_MODEL_RE.fullmatch(value)):
+        return value
+    return "other"
 
 def load_rules(directory):
     rules = []
@@ -113,7 +123,7 @@ def load_rules(directory):
             rules.append(rule)
             if isinstance(rule.get("id"), str):
                 by_id[rule["id"]] = rule
-        except (OSError, UnicodeError, json.JSONDecodeError):
+        except (OSError, ValueError, RecursionError):
             continue
     return rules, by_id
 
@@ -187,7 +197,7 @@ def first_timestamp(path):
                     continue
                 try:
                     value = json.loads(line).get("timestamp")
-                except (json.JSONDecodeError, AttributeError):
+                except (ValueError, RecursionError, AttributeError):
                     continue
                 parsed = parse_time(value)
                 if parsed:
@@ -214,7 +224,34 @@ def eligible_files(directory, since, sample):
         result.append(path)
     return sorted(result, key=lambda item: (first_timestamp(item), str(item)))
 
+def codex_directories(directory):
+    """The sessions folder, plus the archived one that sits next to it."""
+    path = Path(directory)
+    return [path, path.parent / "archived_sessions"] if path.name == "sessions" else [path]
+
+def compressed_count(directories, since, sample, excludes):
+    """Compressed logs are not read. Count the ones in the window that have no plain copy."""
+    count = 0
+    for directory in directories:
+        for path in Path(directory).rglob("*.jsonl.zst"):
+            try:
+                if path.with_suffix("").exists() or any(term in str(path).lower() for term in excludes):
+                    continue
+                if not sample and since and dt.datetime.fromtimestamp(
+                        path.stat().st_mtime, dt.timezone.utc) < since:
+                    continue
+            except OSError:
+                continue
+            count += 1
+    return count
+
+def check_ids(*values):
+    """Raise for an id or name that is not plain text, so the row is skipped."""
+    if any(value is not None and not isinstance(value, str) for value in values):
+        raise TypeError("id or name is not text")
+
 def make_tool(call_id, name, raw_input, kind=""):
+    check_ids(call_id, name)
     raw = raw_input if isinstance(raw_input, str) else json.dumps(
         raw_input, sort_keys=True, separators=(",", ":"), default=str)
     waiting = waiting_tool(name, raw, kind)
@@ -225,7 +262,7 @@ def make_tool(call_id, name, raw_input, kind=""):
         try:
             candidate = json.loads(raw)
             parsed_input = candidate if isinstance(candidate, dict) else None
-        except json.JSONDecodeError:
+        except (ValueError, RecursionError):
             pass
     if name == "Bash":
         command = parsed_input.get("command", "") if parsed_input else raw
@@ -251,7 +288,7 @@ def waiting_tool(name, raw, kind=""):
             parsed = json.loads(raw)
             command = parsed.get("command", "") if isinstance(parsed, dict) else ""
             command = command if isinstance(command, str) else ""
-        except json.JSONDecodeError:
+        except (ValueError, RecursionError):
             command = raw
         command = command.strip().lower()
         return command.startswith("sleep ") or (
@@ -272,6 +309,7 @@ def claude_file(path, excludes):
     calls, results, compactions, cwds = [], {}, [], set()
     by_key = {}
     forked = False
+    skipped = 0
     try:
         handle = path.open(encoding="utf-8", errors="replace")
     except OSError:
@@ -283,90 +321,92 @@ def claude_file(path, excludes):
                 continue
             try:
                 row = json.loads(line)
-            except json.JSONDecodeError:
-                continue
-            if not isinstance(row, dict):
-                continue
-            cwd = row.get("cwd")
-            if isinstance(cwd, str):
-                cwds.add(cwd)
-            row_type = row.get("type")
-            forked = forked or bool(
-                row.get("forkedSkill") or row.get("isCompactSummary") and not by_key)
-            timestamp = parse_time(row.get("timestamp"))
-            session = row.get("sessionId") if isinstance(row.get("sessionId"), str) else ""
-            agent = row.get("agentId") if isinstance(row.get("agentId"), str) else ""
-            thread = session + ":" + agent
-            if row_type == "system" and row.get("subtype") == "compact_boundary":
-                compactions.append((thread, timestamp))
-            elif row_type == "user":
-                message = row.get("message")
-                content = message.get("content") if isinstance(message, dict) else None
-                if not isinstance(content, list):
-                    continue
-                for block in content:
-                    if not isinstance(block, dict) or block.get("type") != "tool_result":
+                if not isinstance(row, dict):
+                    raise TypeError("row is not an object")
+                cwd = row.get("cwd")
+                if isinstance(cwd, str):
+                    cwds.add(cwd)
+                row_type = row.get("type")
+                forked = forked or bool(
+                    row.get("forkedSkill") or row.get("isCompactSummary") and not by_key)
+                timestamp = parse_time(row.get("timestamp"))
+                session = row.get("sessionId") if isinstance(row.get("sessionId"), str) else ""
+                agent = row.get("agentId") if isinstance(row.get("agentId"), str) else ""
+                thread = session + ":" + agent
+                if row_type == "system" and row.get("subtype") == "compact_boundary":
+                    compactions.append((thread, timestamp))
+                elif row_type == "user":
+                    message = row.get("message")
+                    content = message.get("content") if isinstance(message, dict) else None
+                    if not isinstance(content, list):
                         continue
-                    call_id = block.get("tool_use_id")
-                    if not isinstance(call_id, str):
+                    for block in content:
+                        if not isinstance(block, dict) or block.get("type") != "tool_result":
+                            continue
+                        call_id = block.get("tool_use_id")
+                        check_ids(call_id)
+                        if call_id is None:
+                            continue
+                        chars = text_chars(block.get("content"))
+                        result_value = block.get("content")
+                        results[call_id] = (chars, digest(result_value), bool(block.get("is_error")))
+                elif row_type == "assistant":
+                    message = row.get("message")
+                    if not isinstance(message, dict) or message.get("model") == "<synthetic>":
                         continue
-                    chars = text_chars(block.get("content"))
-                    result_value = block.get("content")
-                    results[call_id] = (chars, digest(result_value), bool(block.get("is_error")))
-            elif row_type == "assistant":
-                message = row.get("message")
-                if not isinstance(message, dict) or message.get("model") == "<synthetic>":
-                    continue
-                usage = message.get("usage")
-                if not isinstance(usage, dict):
-                    continue
-                creation = usage.get("cache_creation")
-                creation = creation if isinstance(creation, dict) else {}
-                amounts = {
-                    "uncached": number(usage.get("input_tokens")),
-                    "cache_read": number(usage.get("cache_read_input_tokens")),
-                    "write_short": number(creation.get("ephemeral_5m_input_tokens")),
-                    "write_long": number(creation.get("ephemeral_1h_input_tokens")),
-                    "output": number(usage.get("output_tokens")),
-                }
-                if not amounts["write_short"] and not amounts["write_long"]:
-                    amounts["write_short"] = number(usage.get("cache_creation_input_tokens"))
-                if not any(amounts.values()):
-                    continue
-                key = (message.get("id"), row.get("requestId"))
-                if key == (None, None):
-                    key = ("missing", row.get("timestamp"), digest(usage))
-                blocks = message.get("content")
-                tools = []
-                if isinstance(blocks, list):
-                    for block in blocks:
-                        if isinstance(block, dict) and block.get("type") == "tool_use":
-                            tools.append(make_tool(block.get("id"), block.get("name"), block.get("input")))
-                if key not in by_key:
-                    call = normalized_call("claude", thread, session, bool(agent),
-                                           message.get("model"), timestamp, amounts, tools)
-                    call["cwd"] = cwd if isinstance(cwd, str) else ""
-                    call["dedupe"] = key
-                    call["position"] = len(calls)
-                    calls.append(call)
-                    by_key[key] = call
-                else:
-                    call = by_key[key]
-                    known = {item["id"] for item in call["tools"]}
-                    call["tools"].extend(item for item in tools if item["id"] not in known)
-                    if sum(amounts.values()) > call["context"] + call["output"]:
-                        replacement = normalized_call("claude", thread, session, bool(agent),
-                                                      message.get("model"), timestamp, amounts, call["tools"])
-                        replacement.update({"cwd": call["cwd"], "dedupe": key, "position": call["position"]})
-                        calls[call["position"]] = replacement
-                        by_key[key] = replacement
+                    usage = message.get("usage")
+                    if not isinstance(usage, dict):
+                        continue
+                    creation = usage.get("cache_creation")
+                    creation = creation if isinstance(creation, dict) else {}
+                    amounts = {
+                        "uncached": number(usage.get("input_tokens")),
+                        "cache_read": number(usage.get("cache_read_input_tokens")),
+                        "write_short": number(creation.get("ephemeral_5m_input_tokens")),
+                        "write_long": number(creation.get("ephemeral_1h_input_tokens")),
+                        "output": number(usage.get("output_tokens")),
+                    }
+                    if not amounts["write_short"] and not amounts["write_long"]:
+                        amounts["write_short"] = number(usage.get("cache_creation_input_tokens"))
+                    if not any(amounts.values()):
+                        continue
+                    check_ids(message.get("id"), row.get("requestId"), message.get("model"))
+                    key = (message.get("id"), row.get("requestId"))
+                    if key == (None, None):
+                        key = ("missing", row.get("timestamp"), digest(usage))
+                    blocks = message.get("content")
+                    tools = []
+                    if isinstance(blocks, list):
+                        for block in blocks:
+                            if isinstance(block, dict) and block.get("type") == "tool_use":
+                                tools.append(make_tool(block.get("id"), block.get("name"), block.get("input")))
+                    if key not in by_key:
+                        call = normalized_call("claude", thread, session, bool(agent),
+                                               message.get("model"), timestamp, amounts, tools)
+                        call["cwd"] = cwd if isinstance(cwd, str) else ""
+                        call["dedupe"] = key
+                        call["position"] = len(calls)
+                        calls.append(call)
+                        by_key[key] = call
+                    else:
+                        call = by_key[key]
+                        known = {item["id"] for item in call["tools"]}
+                        call["tools"].extend(item for item in tools if item["id"] not in known)
+                        if sum(amounts.values()) > call["context"] + call["output"]:
+                            replacement = normalized_call("claude", thread, session, bool(agent),
+                                                          message.get("model"), timestamp, amounts, call["tools"])
+                            replacement.update({"cwd": call["cwd"], "dedupe": key, "position": call["position"]})
+                            calls[call["position"]] = replacement
+                            by_key[key] = replacement
+            except Exception:  # one odd row must never stop the report
+                skipped += 1
     target_text = str(path).lower() + "\n" + "\n".join(cwds).lower()
     if any(term in target_text for term in excludes):
         return {"excluded": True}
     for call in calls:
         call["inherited"] = forked
     return {"excluded": False, "calls": calls, "results": results,
-            "compactions": compactions, "cwds": cwds}
+            "compactions": compactions, "cwds": cwds, "skipped": skipped}
 
 def output_head(value):
     if isinstance(value, str):
@@ -396,6 +436,7 @@ def codex_file(path, excludes):
     records, legacy, results, compactions, cwds = [], [], {}, [], set()
     meta, model, pending, legacy_pending = None, "", [], []
     previous_total = object()
+    skipped = 0
     try:
         handle = path.open(encoding="utf-8", errors="replace")
     except OSError:
@@ -408,60 +449,64 @@ def codex_file(path, excludes):
                 continue
             try:
                 row = json.loads(line)
-            except json.JSONDecodeError:
-                continue
-            if not isinstance(row, dict):
-                continue
-            timestamp = parse_time(row.get("timestamp"))
-            row_type, payload = row.get("type"), row.get("payload")
-            payload = payload if isinstance(payload, dict) else {}
-            if row_type == "session_meta" and meta is None:
-                meta = payload
-                if isinstance(payload.get("cwd"), str):
-                    cwds.add(payload["cwd"])
-            elif row_type == "turn_context":
-                if isinstance(payload.get("model"), str):
-                    model = payload["model"]
-                if isinstance(payload.get("cwd"), str):
-                    cwds.add(payload["cwd"])
-            elif row_type == "compacted":
-                compactions.append(timestamp)
-            elif row_type == "response_item":
-                kind = payload.get("type")
-                if kind in {"custom_tool_call", "function_call"}:
-                    raw = payload.get("input") if kind == "custom_tool_call" else payload.get("arguments")
-                    made = make_tool(payload.get("call_id"), payload.get("name"), raw, kind)
-                    pending.append(made)
-                    legacy_pending.append(made)
-                elif kind in {"custom_tool_call_output", "function_call_output"}:
-                    call_id = payload.get("call_id")
-                    output = payload.get("output")
-                    if isinstance(call_id, str):
-                        results[call_id] = (text_chars(output), digest(output_body(output)),
-                                            output_head(output).startswith("Script failed"))
-            elif row_type == "token_usage_record":
-                usage = codex_usage(payload.get("usage"))
-                if usage:
-                    record_id = payload.get("response_id")
-                    if not isinstance(record_id, str):
-                        record_id = ("missing", row.get("timestamp"), digest(payload.get("usage")))
-                    records.append((timestamp, record_id,
-                                    payload.get("model") or model, usage, pending))
-                    pending = []
-            elif row_type == "event_msg" and payload.get("type") == "token_count":
-                info = payload.get("info")
-                if not isinstance(info, dict):
-                    continue
-                total = info.get("total_token_usage")
-                last = info.get("last_token_usage")
-                total_value = total.get("total_tokens") if isinstance(total, dict) else None
-                if total_value == previous_total:
-                    continue
-                previous_total = total_value
-                usage = codex_usage(last)
-                if usage:
-                    legacy.append((timestamp, ("legacy", timestamp, total_value), model, usage, legacy_pending))
-                    legacy_pending = []
+                if not isinstance(row, dict):
+                    raise TypeError("row is not an object")
+                timestamp = parse_time(row.get("timestamp"))
+                row_type, payload = row.get("type"), row.get("payload")
+                payload = payload if isinstance(payload, dict) else {}
+                if row_type == "session_meta" and meta is None:
+                    meta = payload
+                    if isinstance(payload.get("cwd"), str):
+                        cwds.add(payload["cwd"])
+                elif row_type == "turn_context":
+                    if isinstance(payload.get("model"), str):
+                        model = payload["model"]
+                    if isinstance(payload.get("cwd"), str):
+                        cwds.add(payload["cwd"])
+                elif row_type == "compacted":
+                    compactions.append(timestamp)
+                elif row_type == "response_item":
+                    kind = payload.get("type")
+                    if kind in {"custom_tool_call", "function_call"}:
+                        raw = payload.get("input") if kind == "custom_tool_call" else payload.get("arguments")
+                        made = make_tool(payload.get("call_id"), payload.get("name"), raw, kind)
+                        pending.append(made)
+                        legacy_pending.append(made)
+                    elif kind in {"custom_tool_call_output", "function_call_output"}:
+                        call_id = payload.get("call_id")
+                        output = payload.get("output")
+                        check_ids(call_id)
+                        if call_id is not None:
+                            results[call_id] = (text_chars(output), digest(output_body(output)),
+                                                output_head(output).startswith("Script failed"))
+                elif row_type == "token_usage_record":
+                    usage = codex_usage(payload.get("usage"))
+                    if usage:
+                        check_ids(payload.get("response_id"), payload.get("model"))
+                        record_id = payload.get("response_id")
+                        if not isinstance(record_id, str):
+                            record_id = ("missing", row.get("timestamp"), digest(payload.get("usage")))
+                        records.append((timestamp, record_id,
+                                        payload.get("model") or model, usage, pending))
+                        pending = []
+                elif row_type == "event_msg" and payload.get("type") == "token_count":
+                    info = payload.get("info")
+                    if not isinstance(info, dict):
+                        continue
+                    total = info.get("total_token_usage")
+                    last = info.get("last_token_usage")
+                    total_value = total.get("total_tokens") if isinstance(total, dict) else None
+                    if total_value is not None and not isinstance(total_value, int):
+                        raise TypeError("token total is not a number")
+                    if total_value == previous_total:
+                        continue
+                    previous_total = total_value
+                    usage = codex_usage(last)
+                    if usage:
+                        legacy.append((timestamp, ("legacy", timestamp, total_value), model, usage, legacy_pending))
+                        legacy_pending = []
+            except Exception:  # one odd row must never stop the report
+                skipped += 1
     target_text = str(path).lower() + "\n" + "\n".join(cwds).lower()
     if any(term in target_text for term in excludes):
         return {"excluded": True}
@@ -480,22 +525,27 @@ def codex_file(path, excludes):
         call["inherited"] = bool(meta.get("forked_from_id"))
         calls.append(call)
     return {"excluded": False, "calls": calls, "results": results,
-            "compactions": [(session, value) for value in compactions], "cwds": cwds}
+            "compactions": [(session, value) for value in compactions], "cwds": cwds,
+            "skipped": skipped}
 
 def collect(args, since):
     calls, compactions = [], []
     seen_calls, seen_tools = {}, set()
-    files_read = files_excluded = 0
-    sources = (("claude", args.claude_dir, claude_file), ("codex", args.codex_dir, codex_file))
-    for _tool, directory, parser in sources:
+    files_read = files_excluded = skipped = 0
+    codex_dirs = codex_directories(args.codex_dir)
+    sources = [(args.claude_dir, claude_file)] + [(item, codex_file) for item in codex_dirs]
+    excludes = [item.lower() for item in args.exclude]
+    compressed = compressed_count([args.claude_dir] + codex_dirs, since, args.sample, excludes)
+    for directory, parser in sources:
         for path in eligible_files(directory, since, args.sample):
-            parsed = parser(path, [item.lower() for item in args.exclude])
+            parsed = parser(path, excludes)
             if not parsed:
                 continue
             if parsed["excluded"]:
                 files_excluded += 1
                 continue
             files_read += 1
+            skipped += parsed["skipped"]
             compactions.extend(parsed["compactions"])
             for call in parsed["calls"]:
                 for item in call["tools"]:
@@ -534,7 +584,8 @@ def collect(args, since):
                         existing.update(call)
                         existing.update(owner)
                         existing["tools"] = kept_tools
-    return calls, compactions, files_read, files_excluded
+    return calls, compactions, files_read, files_excluded, {
+        "skipped_rows": skipped, "compressed_logs_not_read": compressed}
 
 def prepare(calls, compactions, rules):
     markers = {}
@@ -555,7 +606,7 @@ def prepare(calls, compactions, rules):
 def evidence(call, **values):
     row = {"tool": call["tool"], "session": session_label(call["session"]),
            "date": call["timestamp"].date().isoformat() if call["timestamp"] else "unknown",
-           "model": safe_model(call["model"])}
+           "model": safe_model(call["model"], bool(call.get("rule")))}
     if call.get("show_names") and call.get("cwd"):
         row["project"] = os.path.basename(call["cwd"].rstrip(os.sep))
     row.update(values)
@@ -625,9 +676,13 @@ def analyze(calls, threads, start, until, threshold, rules_by_id):
 
     rows, total_tokens, total_usd, causes = [], 0, 0.0, {}
     for thread_calls in threads.values():
-        long_cache = False
+        long_cache = cached_before = False
         for previous, current in zip(thread_calls, thread_calls[1:]):
             long_cache = long_cache or bool(previous["write_long"])
+            cached_before = cached_before or bool(
+                previous["cache_read"] or previous["write_short"] or previous["write_long"])
+            if not cached_before:
+                continue
             if not current["in_window"] or previous["epoch"] != current["epoch"]:
                 continue
             written = current["write_short"] + current["write_long"] + current["uncached"]
@@ -641,8 +696,8 @@ def analyze(calls, threads, start, until, threshold, rules_by_id):
                 current["timestamp"] and previous["timestamp"]) else 0
             if current["model"] != previous["model"]:
                 cause = "model changed"
-            elif gap > (3600 if long_cache else number(
-                    (previous.get("rule") or {}).get("cache_ttl_seconds"))):
+            elif previous.get("rule") and gap > (3600 if long_cache else number(
+                    previous["rule"].get("cache_ttl_seconds"))):
                 cause = "idle longer than cache lifetime"
             causes[cause] = causes.get(cause, 0) + 1
             prices = prices_for(current)
@@ -676,15 +731,15 @@ def analyze(calls, threads, start, until, threshold, rules_by_id):
         for call in thread_calls:
             if not call["in_window"]:
                 continue
+            trimmed = min(baseline, TRIM_STEP)
+            saved_tokens += trimmed
+            saved_usd += trimmed * (input_price(call) or 0)
             excess = max(0, min(call["context"], baseline) - 20000)
             if excess:
                 per_token = input_price(call)
                 if per_token is not None:
                     total_usd += excess * per_token
                 total_tokens += excess
-                trimmed = min(excess, TRIM_STEP)
-                saved_tokens += trimmed
-                saved_usd += trimmed * (per_token or 0)
                 rows.append(evidence(call, tokens=excess, baseline=baseline))
     medians = [f"{group} median first call: {int(statistics.median(values)):,} ({len(values):,} threads)"
                for group, values in sorted(baselines.items())]
@@ -820,7 +875,7 @@ def premium_subagents(threads, window_calls, findings, rules_by_id):
                     savings += actual - alternative
         total_tokens += tokens
         total_usd += savings
-        rows.append(evidence(selected[0], tokens=tokens, cheaper_model=safe_model(cheaper_id)))
+        rows.append(evidence(selected[0], tokens=tokens, cheaper_model=safe_model(cheaper_id, bool(cheaper))))
     detail = "Assumes the cheaper model needs the same tokens, which is unproven."
     if details:
         detail += " Suggested: " + ", ".join(sorted(details)) + "."
@@ -862,16 +917,26 @@ def money(value):
     return f"${value:,.2f}" if value >= 1 or value == 0 else f"${value:.4f}"
 
 def render_text(report, args):
+    notes = []
+    if report["skipped_rows"]:
+        notes.append(f"Skipped {report['skipped_rows']:,} rows that could not be read.")
+    if report["compressed_logs_not_read"]:
+        notes.append(f"{report['compressed_logs_not_read']:,} compressed logs (.jsonl.zst) were not read, "
+                     "so these numbers leave them out.")
+    if report["files_read"] == 0 and report["files_excluded"]:
+        return "\n".join([f"All {report['files_excluded']:,} logs found were excluded by --exclude. "
+                          "Nothing is left to report."] + notes)
     if report["files_read"] == 0:
-        return ("No logs were found in the configured Claude Code projects directory or "
+        return "\n".join(notes + ["No logs were found in the configured Claude Code projects directory or "
                 "Codex sessions directory.\n"
-                "Try --sample to see a report made from invented sample data.")
+                "Try --sample to see a report made from invented sample data."])
     window = ("SAMPLE (made-up data)" if args.sample else
               f"{report['window']['since']} to {report['window']['until']} UTC")
     lines = [f"Token leaks report: {window}",
              f"Files read: {report['files_read']}; files excluded: {report['files_excluded']}"]
     if args.show_names:
         lines.append("WARNING: --show-names is on, so this report contains names.")
+    lines.extend(notes)
     for tool, item in report["totals"].items():
         lines.append(f"{tool.capitalize()}: {item['calls']:,} calls; {item['uncached_input']:,} uncached input; "
                      f"{item['cache_write']:,} cache write; {item['cache_read']:,} cache read; {item['output']:,} output")
@@ -893,7 +958,7 @@ def render_text(report, args):
         saving = finding.get("saving_per_10k_trimmed")
         if saving:
             worth = f" (about {money(saving['usd'])})" if saving["usd"] else ""
-            lines.append(f"   Saving: each 10,000 tokens cut from the first turn would have saved about "
+            lines.append(f"   Saving: cutting the first 10,000 tokens from the first turn would have saved about "
                          f"{saving['tokens']:,} tokens{worth} in this window, assuming the same turns.")
         if finding.get("detail"):
             lines.append("   Note: " + finding["detail"])
@@ -913,21 +978,27 @@ def build_parser():
     script_dir = Path(__file__).resolve().parent
     skill_dir = script_dir.parent
     parser = argparse.ArgumentParser(description="Find wasted tokens in Claude Code and Codex logs.")
-    parser.add_argument("--days", type=int, default=30)
-    parser.add_argument("--since")
-    parser.add_argument("--until")
-    parser.add_argument("--claude-dir", default=os.path.join(
-        os.environ.get("CLAUDE_CONFIG_DIR", os.path.expanduser("~/.claude")), "projects"))
-    parser.add_argument("--codex-dir", default=os.path.join(
-        os.environ.get("CODEX_HOME", os.path.expanduser("~/.codex")), "sessions"))
-    parser.add_argument("--exclude", action="append", default=[])
-    parser.add_argument("--json", action="store_true")
-    parser.add_argument("--sort", choices=("cost", "tokens"), default="cost")
-    parser.add_argument("--top", type=int)
-    parser.add_argument("--show-names", action="store_true")
-    parser.add_argument("--rules", default=str(skill_dir / "rules"))
-    parser.add_argument("--sample", action="store_true")
-    parser.add_argument("--long-context", type=int, default=150000, help=argparse.SUPPRESS)
+    add = parser.add_argument
+    add("--days", type=int, default=30, help="look back this many days (default 30)")
+    add("--since", help="start date, YYYY-MM-DD, from 00:00 UTC (overrides --days)")
+    add("--until", help="end date, YYYY-MM-DD, stops at 00:00 UTC so that day is not included")
+    add("--claude-dir", default=os.path.join(
+        os.environ.get("CLAUDE_CONFIG_DIR", os.path.expanduser("~/.claude")), "projects"),
+        help="Claude Code projects folder")
+    add("--codex-dir", default=os.path.join(
+        os.environ.get("CODEX_HOME", os.path.expanduser("~/.codex")), "sessions"),
+        help="Codex sessions folder (archived_sessions next to it is read too)")
+    add("--exclude", action="append", default=[], metavar="TEXT",
+        help="drop any log whose path or working folder contains TEXT (repeatable)")
+    add("--json", action="store_true", help="print JSON instead of text")
+    add("--sort", choices=("cost", "tokens"), default="cost",
+        help="order findings by estimated list price (default) or raw tokens")
+    add("--top", type=int, metavar="N", help="show only the first N findings")
+    add("--show-names", action="store_true", help="include project, file, and MCP tool names")
+    add("--rules", default=str(skill_dir / "rules"), help="folder of model price files")
+    add("--sample", action="store_true", help="run on the bundled made-up data")
+    add("--long-context", type=int, default=150000, metavar="N",
+        help="context size that counts as long (default 150000)")
     parser.set_defaults(sample_dir=str(skill_dir / "sample"))
     return parser
 
@@ -944,6 +1015,8 @@ def run(argv=None):
     try:
         until = date_arg(args.until, "--until") if args.until else now
         since = date_arg(args.since, "--since") if args.since else until - dt.timedelta(days=max(0, args.days))
+    except OverflowError:
+        parser.error("--days is too large")
     except ValueError as error:
         parser.error(str(error))
     if since >= until:
@@ -954,7 +1027,7 @@ def run(argv=None):
         since = dt.datetime.min.replace(tzinfo=dt.timezone.utc)
         until = dt.datetime.max.replace(tzinfo=dt.timezone.utc)
     rules, rules_by_id = load_rules(args.rules)
-    calls, compactions, files_read, files_excluded = collect(args, since)
+    calls, compactions, files_read, files_excluded, unread = collect(args, since)
     for call in calls:
         call["show_names"] = args.show_names
     threads = prepare(calls, compactions, rules)
@@ -971,7 +1044,7 @@ def run(argv=None):
         "files_read": files_read, "files_excluded": files_excluded,
         "totals": tool_totals, "estimated_list_price_usd": list_price,
         "priced_call_share": priced_count / len(window_calls) if window_calls else 0,
-        "findings": findings, "not_priced_models": unknown,
+        "findings": findings, "not_priced_models": unknown, **unread,
     }
     if args.show_names:
         report["privacy_warning"] = "This report contains names because --show-names is on."
